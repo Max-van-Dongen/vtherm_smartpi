@@ -45,7 +45,7 @@ import logging
 import time
 from dataclasses import replace
 from datetime import datetime
-from math import exp
+from math import exp, isfinite
 from typing import Any, Dict, Optional
 
 from .hvac_mode import (
@@ -197,6 +197,8 @@ class SmartPI:
         self._flow_reason = "disabled"
         self._pulse_opening: float | None = None
         self._pulse_recovery = False
+        self._comfort_override_until: float | None = None
+        self._pulse_helper_limit: float | None = None
         self._pulse_heat: float | None = None
         self._valve_mode_enabled = bool(enable_valve_linearization)
         # VT valve settings seen by SmartPI; set by the handler in valve mode.
@@ -852,6 +854,7 @@ class SmartPI:
             "target_capacity": self.valve_curve.base.invert(opening),
             "pulse_eligible": self._pulse_eligible(),
             "recovery_eligible": self._pulse_eligible(full_open_recovery=True),
+            "capacity_helper_eligible": self._pulse_eligible(allow_comfort_cut=True),
             "reference_required": (
                 not self._valve_mode_enabled
                 or (self._on_percent > 0 and self.phase != SmartPIPhase.STABLE)
@@ -860,14 +863,14 @@ class SmartPI:
             ),
         }
 
-    def _pulse_eligible(self, *, full_open_recovery: bool = False) -> bool:
-        """A cold-room guard kick permits a full-open recovery command only."""
+    def _pulse_eligible(self, *, full_open_recovery: bool = False, allow_comfort_cut: bool = False) -> bool:
+        """Bounded assistance and passive pump circulation may outlast a comfort cut."""
         return (
             self._valve_mode_enabled
             and self.phase == SmartPIPhase.STABLE
             and not self.calibration_mgr.calibration_requested
             and not self.vt_safety_override
-            and not self.guards.guard_cut_active
+            and (not self.guards.guard_cut_active or allow_comfort_cut)
             and (not self.guards.guard_kick_active or full_open_recovery)
             and (self._max_on_percent is None or self._max_on_percent >= 1.0)
             and (self.valve_curve.params is None or self.valve_curve.params.max_valve >= 100.0)
@@ -876,7 +879,12 @@ class SmartPI:
     @property
     def pulse_opening(self) -> float | None:
         """Current coordinated valve override; native guards take precedence."""
-        if self._pulse_opening is not None and self._pulse_eligible(full_open_recovery=self._pulse_recovery):
+        comfort_override = self._comfort_override_until is not None
+        if comfort_override and time.monotonic() > self._comfort_override_until:
+            return None
+        if self._pulse_opening is not None and self._pulse_eligible(
+            full_open_recovery=self._pulse_recovery, allow_comfort_cut=comfort_override
+        ):
             return self._pulse_opening
         return None
 
@@ -900,6 +908,7 @@ class SmartPI:
         scale, blocked, reason = 1.0, False, "disabled"
         opening = estimated_heat = None
         recovery = False
+        comfort_override_until = helper_limit = None
         if active:
             try:
                 if (
@@ -915,15 +924,24 @@ class SmartPI:
                 )
                 scale = max(MIN_COMMAND_CAPACITY, emission)
                 directive = context.get("pulse_opening")
-                full_open_recovery = context.get("pulse_recovery") is True and directive == 1
+                limit = context.get("pulse_helper_limit")
+                helper = limit is not None and type(directive) in (int, float) and directive == 1
+                if helper and (type(limit) not in (int, float) or not isfinite(limit) or float(room_temperature) >= limit):
+                    directive, helper = 0.0, False
+                overrun = context.get("pulse_overrun") is True and context.get("boiler_active") is False and directive == 1
+                full_open_recovery = context.get("pulse_recovery") is True and directive == 1 and not (helper or overrun)
                 if (
                     type(directive) in (int, float)
                     and directive in (0, 1)
                     and isinstance(context.get("boiler_active"), bool)
-                    and self._pulse_eligible(full_open_recovery=full_open_recovery)
+                    and self._pulse_eligible(full_open_recovery=full_open_recovery, allow_comfort_cut=helper or overrun)
                 ):
                     opening = float(directive)
                     recovery = full_open_recovery
+                    if helper or overrun:
+                        comfort_override_until = float(context["observed_at"]) + 180
+                    if helper:
+                        helper_limit = float(limit)
                     reported = context.get("pulse_valve_feedback")
                     if not context["boiler_active"]:
                         # The twin's delayed history carries previously delivered heat.
@@ -942,7 +960,15 @@ class SmartPI:
                     else str(context.get("reason", "reference"))
                 )
                 if opening is not None:
-                    blocked, reason = True, "boiler_recovery" if recovery else "boiler_pulse"
+                    blocked = True
+                    if overrun:
+                        reason = "boiler_pump_overrun"
+                    elif helper:
+                        reason = "boiler_capacity_helper"
+                    elif recovery:
+                        reason = "boiler_recovery"
+                    else:
+                        reason = "boiler_pulse"
             except (ValueError, TypeError, KeyError):
                 scale, blocked, reason = (
                     self.valve_curve.scale,
@@ -956,6 +982,8 @@ class SmartPI:
             or opening != self._pulse_opening
         )
         self._pulse_opening = opening
+        self._comfort_override_until = comfort_override_until
+        self._pulse_helper_limit = helper_limit
         self._pulse_recovery = recovery
         delivery_changed = self._pulse_heat != estimated_heat
         self._pulse_heat = estimated_heat
@@ -2064,7 +2092,12 @@ class SmartPI:
         # --- 1. Validation & Handle OFF ---
         if self._validate_and_handle_off(target_temp, current_temp, hvac_mode, power_shedding, off_reason):
             self._pulse_opening = None
+            self._comfort_override_until = self._pulse_helper_limit = None
             return
+
+        if self._pulse_helper_limit is not None and current_temp >= self._pulse_helper_limit:
+            self._pulse_opening = self._pulse_heat = 0.0
+            self._comfort_override_until = self._pulse_helper_limit = None
 
         self.guards.sensor_step_c = self.learn_win.balance.resolution_c
 
@@ -2101,7 +2134,12 @@ class SmartPI:
                 hvac_mode=hvac_mode,
             )
             self.ctl.last_i_mode = "I:OVERRIDE(guard_cut)"
-            self._unwind_integral_during_guard_cut(now, target_temp, current_temp)
+            if self._pulse_helper_limit is None or self.pulse_opening != 1.0:
+                self._unwind_integral_during_guard_cut(now, target_temp, current_temp)
+            else:
+                # This room is warming on another room's call. A forced-zero
+                # integral correction would treat that heat as its own error.
+                self._guard_cut_integral_ts = now
             self._set_linear_output(0.0)
             self._last_calculate_time = None
             return

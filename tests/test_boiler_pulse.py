@@ -236,3 +236,73 @@ def test_deliberate_coast_holds_integral_across_ticks(stable_room):
             assert room.on_percent == 0
             assert room.ctl.integral == pytest.approx(0.5)
             assert room.boiler_heat_request(0.9)["demand"] > 0
+
+
+def test_bounded_assistance_preserves_native_demand_and_comfort_cut(stable_room):
+    room = stable_room
+    with patch("custom_components.vtherm_smartpi.algo.time.monotonic") as clock:
+        clock.return_value = 1200
+        room.guards._guard_cut_active = True
+        room.ctl.integral = 75.0
+        room.calculate(17, 17.4, 7, hvac_mode=VThermHvacMode_HEAT)
+        request = room.boiler_heat_request(0.9)
+        assert request["demand"] == 0 and not request["pulse_eligible"] and request["capacity_helper_eligible"]
+        integral = room.ctl.integral
+        model = room.est.save_state()
+        directive = pulse(1, 1, pulse_helper_limit=18.0)
+        room.set_boiler_context(directive, 17.4, VThermHvacMode_HEAT)
+        clock.return_value += 60
+        room.calculate(17, 17.6, 7, hvac_mode=VThermHvacMode_HEAT)
+        assert room.on_percent == 1 and room.boiler_heat_request(0.9)["demand"] == 0
+        assert room.ctl.integral == integral
+        assert room.est.save_state() == model
+        room.set_boiler_context(directive, 18.0, VThermHvacMode_HEAT)
+        assert room.on_percent == 0
+        room.set_boiler_context(directive, 17.6, VThermHvacMode_HEAT)
+        clock.return_value = 1381
+        assert room.pulse_opening is None
+
+
+@pytest.mark.parametrize("limit", [True, float("inf"), float("nan"), "18", 17.0])
+def test_invalid_or_reached_helper_ceiling_closes_valve(stable_room, limit):
+    stable_room.set_boiler_context(pulse(1, 1, pulse_helper_limit=limit), 17.0, VThermHvacMode_HEAT)
+    assert stable_room.on_percent == 0
+
+
+def test_capacity_assistance_obeys_safety_and_valve_cap(stable_room):
+    directive = pulse(1, 1, pulse_helper_limit=18.0)
+    stable_room.set_boiler_context(directive, 17.4, VThermHvacMode_HEAT)
+    assert stable_room.pulse_opening == 1
+    stable_room.vt_safety_override = True
+    assert stable_room.pulse_opening is None
+    stable_room.vt_safety_override = False
+    stable_room._max_on_percent = 0.6
+    assert stable_room.pulse_opening is None
+
+
+def test_new_temperature_stops_assistance_before_next_boiler_update(stable_room):
+    stable_room.set_boiler_context(pulse(1, 1, pulse_helper_limit=18.0), 17.4, VThermHvacMode_HEAT)
+    stable_room.calculate(17, 18.0, 7, hvac_mode=VThermHvacMode_HEAT)
+    assert stable_room.on_percent == 0
+
+
+def test_passive_pump_overrun_can_keep_a_comfort_cut_valve_open(stable_room):
+    stable_room.guards._guard_cut_active = True
+    with patch("custom_components.vtherm_smartpi.algo.time.monotonic") as clock:
+        clock.return_value = 1200
+        message = pulse(1, 1, active=False, pulse_overrun=True)
+        stable_room.set_boiler_context(message, 19.5, VThermHvacMode_HEAT)
+        assert stable_room.pulse_opening == 1
+        assert stable_room.pulse_estimated_delivery == 0
+        assert not stable_room.boiler_heat_request(0.9)["pulse_eligible"]
+        clock.return_value += 181
+        assert stable_room.pulse_opening is None
+    stable_room.set_boiler_context(pulse(1, 1, pulse_overrun=True), 19.5, VThermHvacMode_HEAT)
+    assert stable_room.pulse_opening is None
+
+
+@pytest.mark.parametrize("role", [{"pulse_helper_limit": 18.0}, {"pulse_overrun": True, "active": False}])
+def test_mixed_roles_cannot_bypass_kick_guard(stable_room, role):
+    stable_room.guards._guard_kick_active = True
+    stable_room.set_boiler_context(pulse(1, 1, pulse_recovery=True, **role), 17.4, VThermHvacMode_HEAT)
+    assert stable_room.pulse_opening is None
