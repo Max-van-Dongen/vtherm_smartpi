@@ -306,3 +306,64 @@ def test_mixed_roles_cannot_bypass_kick_guard(stable_room, role):
     stable_room.guards._guard_kick_active = True
     stable_room.set_boiler_context(pulse(1, 1, pulse_recovery=True, **role), 17.4, VThermHvacMode_HEAT)
     assert stable_room.pulse_opening is None
+
+
+@pytest.mark.asyncio
+async def test_last_caller_keeps_valve_during_local_comfort_cut_and_parking(stable_room, fake_handler_runtime):
+    thermostat = fake_handler_runtime
+    thermostat.prop_algorithm = stable_room
+    thermostat.current_temperature = thermostat.target_temperature = 20.0
+    scheduler = thermostat.cycle_scheduler = FakeReceiptCycleScheduler()
+    scheduler.is_valve_mode = True
+    handler = SmartPIHandler(thermostat)
+    handler.on_scheduler_ready(scheduler)
+
+    with patch("custom_components.vtherm_smartpi.algo.time.monotonic") as clock:
+        clock.return_value = 1200
+        thermostat.boiler_flow_context = pulse(1, 1, pulse_last_open=True)
+        await handler.control_heating()
+        thermostat.current_temperature = 21.0
+        # A local update arrives before the boiler has processed its OFF call.
+        await handler.control_heating()
+        assert stable_room.guards.guard_cut_active
+        assert stable_room.boiler_heat_request(0.9)["demand"] == 0
+        assert not stable_room.boiler_heat_request(0.9)["pulse_eligible"]
+        for elapsed, in_overrun in ((1, True), (61, False), (7200, False)):
+            clock.return_value = 1200 + elapsed
+            thermostat.boiler_flow_context = pulse(1, None, active=False, pulse_parked=True, pulse_overrun=in_overrun)
+            await handler.control_heating()
+            assert stable_room.pulse_estimated_delivery == 0
+        assert all(call.args[1] == 1 for call in scheduler.start_cycle.await_args_list)
+
+        thermostat.boiler_flow_context = pulse(0, 1, active=False)
+        await handler.control_heating()
+        assert scheduler.start_cycle.await_args.args[1] == 0
+        assert stable_room.pulse_opening == 0
+
+
+@pytest.mark.parametrize("feedback", [None, 0, 0.99, True])
+def test_last_open_flag_needs_full_valve_confirmation(stable_room, feedback):
+    stable_room.guards._guard_cut_active = True
+    stable_room.set_boiler_context(pulse(1, feedback, pulse_last_open=True), 20.5, VThermHvacMode_HEAT)
+    assert stable_room.pulse_opening is None
+
+
+@pytest.mark.parametrize("role", [{"pulse_last_open": True}, {"pulse_parked": True, "active": False}])
+def test_last_valve_roles_expire_and_obey_safety(stable_room, role):
+    stable_room.guards._guard_cut_active = True
+    with patch("custom_components.vtherm_smartpi.algo.time.monotonic") as clock:
+        clock.return_value = 1200
+        stable_room.set_boiler_context(pulse(1, 1, **role), 20.5, VThermHvacMode_HEAT)
+        assert stable_room.pulse_opening == 1
+        stable_room.vt_safety_override = True
+        assert stable_room.pulse_opening is None
+        stable_room.vt_safety_override = False
+        clock.return_value += 181
+        assert stable_room.pulse_opening is None
+
+
+@pytest.mark.parametrize("role", [{"pulse_last_open": True, "active": False}, {"pulse_parked": True}])
+def test_last_valve_role_requires_its_matching_boiler_state(stable_room, role):
+    stable_room.guards._guard_cut_active = True
+    stable_room.set_boiler_context(pulse(1, 1, **role), 20.5, VThermHvacMode_HEAT)
+    assert stable_room.pulse_opening is None

@@ -864,13 +864,13 @@ class SmartPI:
         }
 
     def _pulse_eligible(self, *, full_open_recovery: bool = False, allow_comfort_cut: bool = False) -> bool:
-        """Bounded assistance and passive pump circulation may outlast a comfort cut."""
+        """A coordinator can retain a circulation path across a soft comfort cut."""
         return (
             self._valve_mode_enabled
             and self.phase == SmartPIPhase.STABLE
             and not self.calibration_mgr.calibration_requested
             and not self.vt_safety_override
-            and (not self.guards.guard_cut_active or allow_comfort_cut)
+            and (not self.guards.guard_cut_active or (allow_comfort_cut and not self.guards.guard_kick_active))
             and (not self.guards.guard_kick_active or full_open_recovery)
             and (self._max_on_percent is None or self._max_on_percent >= 1.0)
             and (self.valve_curve.params is None or self.valve_curve.params.max_valve >= 100.0)
@@ -883,7 +883,7 @@ class SmartPI:
         if comfort_override and time.monotonic() > self._comfort_override_until:
             return None
         if self._pulse_opening is not None and self._pulse_eligible(
-            full_open_recovery=self._pulse_recovery, allow_comfort_cut=comfort_override
+            full_open_recovery=self._pulse_recovery, allow_comfort_cut=comfort_override or self._pulse_opening == 0
         ):
             return self._pulse_opening
         return None
@@ -928,21 +928,31 @@ class SmartPI:
                 helper = limit is not None and type(directive) in (int, float) and directive == 1
                 if helper and (type(limit) not in (int, float) or not isfinite(limit) or float(room_temperature) >= limit):
                     directive, helper = 0.0, False
-                overrun = context.get("pulse_overrun") is True and context.get("boiler_active") is False and directive == 1
-                full_open_recovery = context.get("pulse_recovery") is True and directive == 1 and not (helper or overrun)
+                parked = (
+                    directive == 1 and context.get("boiler_active") is False
+                    and (context.get("pulse_parked") is True or context.get("pulse_overrun") is True)
+                )
+                reported = context.get("pulse_valve_feedback")
+                # The room's own control tick can reach the comfort cutoff
+                # before the coordinator handles the resulting shutdown.
+                last_open = (
+                    context.get("pulse_last_open") is True and context.get("boiler_active") is True
+                    and directive == 1 and limit is None and type(reported) in (int, float) and reported == 1
+                )
+                retain_open = helper or parked or last_open
+                full_open_recovery = context.get("pulse_recovery") is True and directive == 1 and not (helper or parked)
                 if (
                     type(directive) in (int, float)
                     and directive in (0, 1)
                     and isinstance(context.get("boiler_active"), bool)
-                    and self._pulse_eligible(full_open_recovery=full_open_recovery, allow_comfort_cut=helper or overrun)
+                    and self._pulse_eligible(full_open_recovery=full_open_recovery, allow_comfort_cut=retain_open or directive == 0)
                 ):
                     opening = float(directive)
                     recovery = full_open_recovery
-                    if helper or overrun:
+                    if retain_open:
                         comfort_override_until = float(context["observed_at"]) + 180
                     if helper:
                         helper_limit = float(limit)
-                    reported = context.get("pulse_valve_feedback")
                     if not context["boiler_active"]:
                         # The twin's delayed history carries previously delivered heat.
                         estimated_heat = 0.0
@@ -961,8 +971,8 @@ class SmartPI:
                 )
                 if opening is not None:
                     blocked = True
-                    if overrun:
-                        reason = "boiler_pump_overrun"
+                    if parked:
+                        reason = "boiler_pump_overrun" if context.get("pulse_overrun") is True else "boiler_parked"
                     elif helper:
                         reason = "boiler_capacity_helper"
                     elif recovery:
