@@ -1,7 +1,5 @@
 {
   "name": "Versatile Thermostat SmartPI",
   "render_readme": true,
-  "homeassistant": "2025.8.0",
-  "zip_release": true,
-  "filename": "vtherm_smartpi.zip"
+  "homeassistant": "2025.8.0"
 }
