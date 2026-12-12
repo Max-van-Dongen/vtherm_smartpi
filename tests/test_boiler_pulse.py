@@ -50,6 +50,82 @@ def test_raw_demand_survives_charge_coast_and_release(stable_room):
     assert not room._flow_learning_blocked
 
 
+@pytest.fixture
+async def heating_valve(stable_room, fake_handler_runtime):
+    """Start a confirmed full-open pulse just inside the lower band."""
+    thermostat = fake_handler_runtime
+    thermostat.prop_algorithm = stable_room
+    thermostat.target_temperature = 20.5
+    thermostat.current_temperature = 20.1
+    thermostat.valve_open_percent = 100
+    thermostat.boiler_flow_context = pulse(1, 1, flow_temperature=72.8, reference_temperature=75)
+    scheduler = thermostat.cycle_scheduler = FakeReceiptCycleScheduler()
+    scheduler.is_valve_mode = True
+    handler = SmartPIHandler(thermostat)
+    handler.on_scheduler_ready(scheduler)
+    # A learned cooling rate enables near-band detection.
+    stable_room.est.learn_ok_count_b = 20
+    stable_room.est._b_hat_hist.extend([stable_room.est.b] * 10)
+    stable_room.est.a = 0.1
+    await handler.control_heating()
+    assert stable_room.in_near_band
+    assert stable_room.calculated_on_percent < 0.99
+    assert scheduler.start_cycle.await_args.args[1] == 1.0
+    return handler, thermostat
+
+
+@pytest.mark.asyncio
+async def test_cold_edge_keeps_confirmed_heating_valve_fully_open(heating_valve, stable_room):
+    handler, thermostat = heating_valve
+    thermostat.current_temperature = 20.0
+    await handler.control_heating()
+    assert not stable_room.guards.guard_kick_active
+    assert stable_room.boiler_heat_request(0.9)["pulse_eligible"]
+    assert stable_room.calculated_on_percent < 0.99
+    assert thermostat.cycle_scheduler.start_cycle.await_args.args == (VThermHvacMode_HEAT, 1.0, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "changes"),
+    [
+        (100, {"pulse_valve_feedback": None}),
+        (100, {"pulse_valve_feedback": 0.99}),
+        (100, {"pulse_valve_feedback": True}),
+        (100, {"pulse_opening": 0}),
+        (100, {"boiler_active": False}),
+        (100, {"pulse_helper_limit": 21.0}),
+        (100, {"pulse_parked": True}),
+        (100, {"pulse_overrun": True}),
+        (100, {"observed_at": time.monotonic() - 240}),
+        (99, {}),
+    ],
+)
+async def test_cold_edge_still_kicks_without_confirmed_active_caller(heating_valve, stable_room, command, changes):
+    handler, thermostat = heating_valve
+    thermostat.valve_open_percent = command
+    thermostat.boiler_flow_context.update(changes)
+    thermostat.current_temperature = 20.0
+    await handler.control_heating()
+    assert stable_room.guards.guard_kick_active
+    assert stable_room.pulse_opening is None
+
+
+@pytest.mark.asyncio
+async def test_guard_uses_feedback_after_cycle_cancellation(heating_valve, stable_room):
+    handler, thermostat = heating_valve
+
+    async def lose_confirmation():
+        thermostat.cycle_scheduler.is_cycle_running = False
+        thermostat.boiler_flow_context = pulse(1, None)
+
+    thermostat.cycle_scheduler.cancel_cycle.side_effect = lose_confirmation
+    thermostat.current_temperature = 20.0
+    await handler.control_heating(force=True)
+    assert stable_room.guards.guard_kick_active
+    assert stable_room.pulse_opening is None
+
+
 @pytest.mark.asyncio
 async def test_target_jump_recovery_opens_valve_during_guard_kick(stable_room, fake_handler_runtime):
     thermostat = fake_handler_runtime
@@ -78,6 +154,13 @@ async def test_target_jump_recovery_opens_valve_during_guard_kick(stable_room, f
     assert "request_id" not in start.kwargs
     assert stable_room.pulse_opening == 1.0
     assert stable_room.linear_committed_on_percent == 0.0
+
+    # An existing kick must still reset when confirmed recovery reaches the band.
+    thermostat.valve_open_percent = 100
+    thermostat.boiler_flow_context = pulse(1, 1, pulse_recovery=True)
+    thermostat.current_temperature = thermostat.target_temperature
+    await handler.control_heating()
+    assert not stable_room.guards.guard_kick_active
 
 
 @pytest.mark.parametrize(

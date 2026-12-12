@@ -30,6 +30,14 @@ the valve to 0% for the coast. SmartPI continues to calculate room demand
 in reference heat units so the coordinator can estimate when to stop heating
 and let the radiator's stored heat carry the room toward its target.
 
+When a room falls below its lower temperature band during an active heat
+call, SmartPI checks whether the valve is already fully open. If the
+coordinator requests 100% and both the valve command and feedback confirm
+it, the low-temperature guard leaves the pulse running. This avoids a brief
+drop to proportional control that would invalidate the boiler's capacity
+check. Helper valves, parked valves and pump overrun keep their usual guard
+behavior.
+
 SmartPI holds its integral and pauses thermal learning while VTherm controls
 the valve. Initial hysteresis and calibration stay under SmartPI's own control.
 When a cold room needs to recover, VTherm can request a full opening even

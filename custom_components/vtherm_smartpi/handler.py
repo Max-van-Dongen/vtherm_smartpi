@@ -329,25 +329,31 @@ class SmartPIHandler:
             getattr(t, "last_ext_temperature_measure", None),
         )
 
+    def _guard_kick_power(self, algo: SmartPI, context: dict | None) -> float:
+        """A confirmed full-open heating pulse has no further opening to request."""
+        if isinstance(context, dict) and algo.pulse_opening == 1.0:
+            feedback = context.get("pulse_valve_feedback")
+            if (
+                context.get("boiler_active") is True
+                and context.get("pulse_helper_limit") is None
+                and not context.get("pulse_parked")
+                and not context.get("pulse_overrun")
+                and getattr(self._thermostat, "valve_open_percent", None) == 100
+                and type(feedback) in (int, float)
+                and feedback == 1.0
+            ):
+                return 1.0
+        return algo.calculated_on_percent
+
     async def control_heating(self, timestamp=None, force=False):
         """Control heating using SmartPI."""
         t = self._thermostat
         from .smartpi.guards import GuardAction
 
-        algo = t.prop_algorithm if isinstance(t.prop_algorithm, SmartPI) else None
-        if algo is not None:
-            safety = getattr(getattr(t, "safety_manager", None), "is_safety_detected", False)
-            algo.vt_safety_override = safety is True
-            algo.set_boiler_context(
-                getattr(t, "boiler_flow_context", None),
-                t.current_temperature,
-                t.vtherm_hvac_mode,
-            )
-        previous_committed = algo.committed_on_percent if algo is not None else None
         self._pending_publish_signature = self._build_publish_signature()
         input_changed = self._pending_publish_signature != self._last_publish_signature
         self._should_publish_intermediate = (
-            algo is None or timestamp is not None or force or input_changed
+            not isinstance(t.prop_algorithm, SmartPI) or timestamp is not None or force or input_changed
         )
 
         # When a forced recalculation is requested by the thermostat state machine
@@ -358,6 +364,17 @@ class SmartPIHandler:
                 t.prop_algorithm._last_restart_reason = "external_force"
             await t.cycle_scheduler.cancel_cycle()
             force = False
+
+        # Read one snapshot after any awaited cancellation so the accepted
+        # pulse and the guard use the same current valve feedback.
+        algo = t.prop_algorithm if isinstance(t.prop_algorithm, SmartPI) else None
+        boiler_context = None
+        if algo is not None:
+            safety = getattr(getattr(t, "safety_manager", None), "is_safety_detected", False)
+            algo.vt_safety_override = safety is True
+            boiler_context = getattr(t, "boiler_flow_context", None)
+            algo.set_boiler_context(boiler_context, t.current_temperature, t.vtherm_hvac_mode)
+        previous_committed = algo.committed_on_percent if algo is not None else None
 
         if t.prop_algorithm:
             # Learning update
@@ -386,7 +403,7 @@ class SmartPIHandler:
                 target_temp=t.target_temperature,
                 near_band_below=algo.deadband_mgr.near_band_below_deg,
                 in_near_band=algo.in_near_band,
-                on_percent=algo.calculated_on_percent,
+                on_percent=self._guard_kick_power(algo, boiler_context),
                 hvac_mode=t.vtherm_hvac_mode,
                 is_calibration=(algo.phase == SmartPIPhase.CALIBRATION),
                 is_bootstrap=(algo.phase == SmartPIPhase.HYSTERESIS),
