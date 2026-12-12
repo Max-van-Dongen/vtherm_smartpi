@@ -47,6 +47,18 @@ Calibration, safety mode, the high-temperature cut and valve limits retain
 priority. The flow diagnostic reports `boiler_recovery` during an accepted
 full-open recovery.
 
+## Temperature changes and reloads
+
+After a low temperature triggers recovery, the room must warm past the trigger
+by at least 0.05 °C or 1.5 observed sensor steps, whichever is larger. A sensor
+that reports in 0.1 °C steps therefore needs 0.15 °C of recovery above the
+trigger. This avoids repeated restarts when readings alternate between two levels.
+
+Calibration checks the next passive phase against the measured outdoor
+temperature. The existing flow checks still decide whether learning is allowed.
+During a reload, SmartPI protects the saved model until it finishes reading
+the file. If restoration fails, that instance stops saving to protect prior learning.
+
 ## Diagnostics
 
 Under `power.boiler_flow`, `reference_demand_percent` is the SmartPI demand

@@ -19,6 +19,10 @@ LEGACY_STORAGE_KEY = "versatile_thermostat.smartpi.{}"
 SAVE_DELAY_SEC = 300
 
 
+async def _skipped() -> None:
+    """Stand-in for a write that is refused."""
+
+
 class SmartPIStateStore:
     """Load and save the state of one SmartPI algorithm instance."""
 
@@ -32,20 +36,45 @@ class SmartPIStateStore:
         # time.monotonic() deadline of the pending delayed write (0 when none).
         self._save_due = 0.0
 
+        # Until restore succeeds the algorithm only has its defaults. A removed
+        # instance must also stay read-only if an outstanding read completes.
+        self._loaded = False
+        self._closed = False
+        self._warned = False
+
+    def close(self) -> None:
+        """Block future writes after removal or a failed restore."""
+        self._closed = True
+
+    def _refuse_write(self) -> bool:
+        """Protect the stored model until this instance has read it."""
+        if self._closed:
+            return True
+        if self._loaded:
+            return False
+        if not self._warned:
+            self._warned = True
+            _LOGGER.warning("Skipping the SmartPI save until the stored model has been read")
+        return True
+
     async def async_load(self) -> dict[str, Any] | None:
         """Load the saved state, migrating data found under the legacy key."""
         data = await self._store.async_load()
         if data is None:
             data = await self._legacy_store.async_load()
-            if data is not None:
+            if data is not None and not self._closed:
                 self._hass.async_create_task(self._store.async_save(data))
+        self._loaded = True
         return data
 
     def save_now(self, algo) -> Coroutine[Any, Any, None]:
         """Snapshot the algorithm synchronously and return the coroutine writing it.
 
         An immediate Store.async_save supersedes any pending delayed write.
+        A refused write returns a coroutine that does nothing.
         """
+        if self._refuse_write():
+            return _skipped()
         self._save_due = 0.0
         return self._store.async_save(algo.save_state())
 
@@ -55,6 +84,8 @@ class SmartPIStateStore:
         Store.async_delay_save re-arms its timer on every call, so calling it on
         each control cycle would postpone the write indefinitely.
         """
+        if self._refuse_write():
+            return
         now = time.monotonic()
         if now < self._save_due:
             return

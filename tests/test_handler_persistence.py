@@ -1,4 +1,5 @@
 """Test SmartPI state persistence: SmartPIStateStore and its handler wiring."""
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -15,8 +16,11 @@ from fakes.fake_thermostat_runtime import FakeThermostatRuntime
 _MONOTONIC = "custom_components.vtherm_smartpi.state_store.time.monotonic"
 
 
-def _build_store() -> tuple[SmartPIStateStore, MagicMock, MagicMock, MagicMock]:
-    """Return a state store over mocked primary and legacy HA Store objects."""
+def _build_store(loaded: bool = True) -> tuple[SmartPIStateStore, MagicMock, MagicMock, MagicMock]:
+    """Return a state store over mocked primary and legacy HA Store objects.
+
+    The store has read its file unless ``loaded`` is False.
+    """
     primary, legacy = MagicMock(), MagicMock()
     for mock in (primary, legacy):
         mock.async_save = AsyncMock()
@@ -28,6 +32,7 @@ def _build_store() -> tuple[SmartPIStateStore, MagicMock, MagicMock, MagicMock]:
         (1, "vtherm_smartpi.my_vtherm"),
         (1, "versatile_thermostat.smartpi.my_vtherm"),
     ]
+    store._loaded = loaded
     return store, primary, legacy, hass
 
 
@@ -147,6 +152,62 @@ async def test_save_now_snapshots_synchronously_and_supersedes_pending_write():
     assert primary.async_delay_save.call_count == 2
 
 
+@pytest.mark.asyncio
+async def test_writes_are_refused_until_the_file_has_been_read():
+    """A store that has not read its file writes nothing, neither now nor delayed."""
+    store, primary, _legacy, _hass = _build_store(loaded=False)
+    algo = _algo({"snapshot": 1})
+
+    await store.save_now(algo)
+    store.schedule_save(algo)
+
+    algo.save_state.assert_not_called()
+    primary.async_save.assert_not_called()
+    primary.async_delay_save.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", [None, {"k": 1}])
+async def test_writes_are_allowed_once_the_file_has_been_read(data):
+    """Reading the file opens the gate, also when there is no file."""
+    store, primary, _legacy, _hass = _build_store(loaded=False)
+    primary.async_load.return_value = data
+
+    await store.async_load()
+    await store.save_now(_algo({"snapshot": 1}))
+
+    primary.async_save.assert_awaited_once_with({"snapshot": 1})
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_keeps_the_gate_closed():
+    """The file stays untouched when it could not be read."""
+    store, primary, _legacy, _hass = _build_store(loaded=False)
+    primary.async_load.side_effect = OSError("disk")
+
+    with pytest.raises(OSError):
+        await store.async_load()
+    await store.save_now(_algo({"snapshot": 1}))
+    store.schedule_save(_algo({"snapshot": 1}))
+
+    primary.async_save.assert_not_called()
+    primary.async_delay_save.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_closed_store_refuses_writes_even_after_its_read_completes():
+    """A store closed while its read is in flight stays closed."""
+    store, primary, _legacy, _hass = _build_store(loaded=False)
+
+    store.close()
+    await store.async_load()
+    await store.save_now(_algo({"snapshot": 1}))
+    store.schedule_save(_algo({"snapshot": 1}))
+
+    primary.async_save.assert_not_called()
+    primary.async_delay_save.assert_not_called()
+
+
 def _build_handler() -> tuple[SmartPIHandler, FakeThermostatRuntime, MagicMock]:
     """Return a handler (OFF mode, real SmartPI) wired to a mocked state store."""
     thermostat = FakeThermostatRuntime()
@@ -219,3 +280,84 @@ async def test_async_added_to_hass_loads_state_into_algorithm():
     await handler.async_added_to_hass()
 
     thermostat.prop_algorithm.load_state.assert_called_once_with({"k": 1})
+
+
+def _real_stores_handler():
+    """A handler whose primary and legacy stores are real, over HA Store objects whose reads are controlled."""
+    handler, thermostat, _store = _build_handler()
+    store, primary, legacy, _hass = _build_store(loaded=False)
+    handler._store = store
+    thermostat.prop_algorithm.load_state = MagicMock()
+    thermostat.hass.async_create_task = MagicMock(side_effect=lambda coro: coro.close())
+    primary.async_load.return_value = {"saved": True}
+    return handler, thermostat, (primary, legacy)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reading_legacy", [False, True])
+async def test_remove_during_the_restore_writes_nothing_and_stops_the_instance(reading_legacy):
+    """Removing a handler during either read must also prevent a late migration."""
+    handler, thermostat, ha_stores = _real_stores_handler()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_load():
+        started.set()
+        await release.wait()
+        return {"saved": True}
+
+    primary, legacy = ha_stores
+    if reading_legacy:
+        primary.async_load.return_value = None
+        legacy.async_load = slow_load
+    else:
+        primary.async_load = slow_load
+    restoring = asyncio.create_task(handler.async_added_to_hass())
+    await asyncio.wait_for(started.wait(), timeout=5)
+    handler.remove()
+    release.set()
+    await restoring
+    await handler.async_startup()
+    handler._start_recalc_timer()
+    handler._store.schedule_save(thermostat.prop_algorithm)
+
+    for ha_store in ha_stores:
+        ha_store.async_save.assert_not_called()
+        ha_store.async_delay_save.assert_not_called()
+    thermostat.prop_algorithm.load_state.assert_not_called()
+    assert handler._recalc_timer_remove is None
+
+
+@pytest.mark.asyncio
+async def test_remove_after_the_restore_still_saves_the_primary_store():
+    """The final save of a restored instance is unchanged."""
+    handler, thermostat, (primary, _legacy) = _real_stores_handler()
+    await handler.async_added_to_hass()
+    thermostat.prop_algorithm.save_state = MagicMock(return_value={"state": 1})
+    tasks = []
+    thermostat.hass.async_create_task = MagicMock(side_effect=lambda coro: tasks.append(asyncio.create_task(coro)))
+
+    handler.remove()
+    await asyncio.gather(*tasks)
+
+    primary.async_save.assert_awaited_once_with({"state": 1})
+    handler._store.schedule_save(thermostat.prop_algorithm)
+    primary.async_delay_save.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["read", "deserialize"])
+async def test_failed_restore_keeps_the_stored_file(failure):
+    """Neither a read error nor a partial restore can replace the saved model."""
+    handler, thermostat, (primary, _legacy) = _real_stores_handler()
+    if failure == "read":
+        primary.async_load.side_effect = OSError("disk")
+    else:
+        thermostat.prop_algorithm.load_state.side_effect = ValueError("invalid model")
+
+    await handler.async_added_to_hass()
+    handler._store.schedule_save(thermostat.prop_algorithm)
+    await handler._async_save()
+    handler.remove()
+
+    primary.async_save.assert_not_called()
+    primary.async_delay_save.assert_not_called()

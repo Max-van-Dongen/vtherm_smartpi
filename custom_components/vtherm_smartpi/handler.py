@@ -59,6 +59,7 @@ class SmartPIHandler:
         """Initialize handler with parent thermostat reference."""
         self._thermostat = thermostat
         self._store: SmartPIStateStore | None = None
+        self._removed = False
         self._recalc_timer_remove = None
         # Remover of the applied-command receipt callback; None without receipts
         self._receipt_remove = None
@@ -186,14 +187,20 @@ class SmartPIHandler:
         if self._store:
             try:
                 data = await self._store.async_load()
+                if self._removed:
+                    return
                 if data and t.prop_algorithm:
                     t.prop_algorithm.load_state(data)
                     _LOGGER.debug("%s - SmartPI state loaded", t)
             except Exception as e:
+                # A failed restore may leave the algorithm with only part of its model.
+                self._store.close()
                 _LOGGER.error("%s - Failed to load SmartPI state: %s", t, e)
 
     async def async_startup(self):
         """Startup actions."""
+        if self._removed:
+            return
         apply_valve_config_check(self._thermostat, self._valve_linearization_configured)
         # Check if we need to start the periodic recalculation timer
         await self.on_state_changed(True)
@@ -223,6 +230,9 @@ class SmartPIHandler:
             except Exception as e:
                 _LOGGER.error("%s - Failed to save SmartPI state: %s", t, e)
 
+        self._removed = True
+        if self._store is not None:
+            self._store.close()
         self._stop_recalc_timer()
         self._remove_receipt_callback()
         clear_valve_config_issues(t)
@@ -588,7 +598,7 @@ class SmartPIHandler:
     def _start_recalc_timer(self):
         """Start the periodic recalculation timer."""
         t = self._thermostat
-        if self._recalc_timer_remove:
+        if self._recalc_timer_remove or self._removed:
             return
 
         async def _recalc_callback(now):

@@ -8,6 +8,7 @@ import pytest
 from custom_components.vtherm_smartpi.handler import SmartPIHandler
 from custom_components.vtherm_smartpi.hvac_mode import VThermHvacMode_HEAT
 from custom_components.vtherm_smartpi.smartpi.const import AB_MIN_SAMPLES_B
+from custom_components.vtherm_smartpi.smartpi.guards import GuardAction
 from custom_components.vtherm_smartpi.smartpi.valve_curve import ValveCurveParams
 from fakes.fake_cycle_scheduler import FakeReceiptCycleScheduler
 
@@ -450,3 +451,32 @@ def test_last_valve_role_requires_its_matching_boiler_state(stable_room, role):
     stable_room.guards._guard_cut_active = True
     stable_room.set_boiler_context(pulse(1, 1, **role), 20.5, VThermHvacMode_HEAT)
     assert stable_room.pulse_opening is None
+
+
+@pytest.mark.parametrize("step,below,first,reset", [(0.10, 0.44, 20.1, 20.3), (0.05, 0.425, 20.1, 20.2)])
+def test_guard_rearm_and_release_after_recovery(stable_room, step, below, first, reset):
+    """Quantized readings keep the same recovery request until the room warms up."""
+    guards = stable_room.guards
+    guards.sensor_step_c = step
+
+    def read(temp):
+        return guards.check_guard_kick(
+            current_temp=temp,
+            target_temp=20.5,
+            near_band_below=below,
+            in_near_band=True,
+            on_percent=0.27,
+            hvac_mode=VThermHvacMode_HEAT,
+            is_calibration=False,
+        )
+
+    assert read(first - step) == GuardAction.KICK_TRIGGER
+    for temp in (first, first - step, first, first - step):
+        assert read(temp) == GuardAction.KICK_MAINTAIN
+        assert stable_room.boiler_heat_request(0.9)["recovery_eligible"]
+    assert guards.guard_kick_count == 1
+
+    assert read(reset) == GuardAction.KICK_RESET
+    assert stable_room.boiler_heat_request(0.9)["pulse_eligible"]
+    assert read(first - step) == GuardAction.KICK_TRIGGER
+    assert guards.guard_kick_count == 2
