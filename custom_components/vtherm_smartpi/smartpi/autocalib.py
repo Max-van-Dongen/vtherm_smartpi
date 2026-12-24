@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, TYPE_CHECKING
@@ -28,6 +29,7 @@ from .const import (
     AB_B_MIN_PASSIVE_GRADIENT_C,
     AB_B_OUTDOOR_TARGET_MARGIN_C,
     GovernanceRegime,
+    SMARTPI_RECALC_INTERVAL_SEC,
     SmartPIPhase,
     SmartPICalibrationPhase,
     SmartPICalibrationResult,
@@ -96,6 +98,10 @@ class AutoCalibTrigger:
         # retry after an unreachable cycle); None when nothing is scheduled
         self._next_check_ts: float | None = None
         self._last_hourly_check_ts: float | None = None   # wall-clock
+
+        # A deferred opportunity has not triggered a run or spent a retry.
+        # The reason depends on live rooms and schedules, so recheck on load.
+        self.wait_reason: str | None = None
 
         # Post-calib tracking
         self._post_calib_snap_a: int = 0
@@ -184,7 +190,7 @@ class AutoCalibTrigger:
             "model_degraded": self._model_degraded,
             "triggered_params": list(self._triggered_params),
             "next_check_ts": self._next_check_ts,
-            "last_hourly_check_ts": self._last_hourly_check_ts,
+            "last_hourly_check_ts": None if self.wait_reason else self._last_hourly_check_ts,
             "post_calib_snap_a": self._post_calib_snap_a,
             "post_calib_snap_b": self._post_calib_snap_b,
         }
@@ -220,6 +226,7 @@ class AutoCalibTrigger:
         self._model_degraded = bool(state.get("model_degraded", False))
         self._triggered_params = list(state.get("triggered_params", []))
         self._next_check_ts = state.get("next_check_ts")
+        self.wait_reason = None
         self._last_hourly_check_ts = state.get("last_hourly_check_ts")
         self._post_calib_snap_a = int(state.get("post_calib_snap_a", 0))
         self._post_calib_snap_b = int(state.get("post_calib_snap_b", 0))
@@ -228,34 +235,46 @@ class AutoCalibTrigger:
     # Main hourly entry point
     # -------------------------------------------------------------------------
 
+    def recheck_pending_automatic_request(self) -> bool:
+        """Re-evaluate an unstarted automatic request saved by older versions."""
+        if self._state != AutoCalibState.TRIGGERED or "manual_request" in self._triggered_params:
+            return False
+        self._state = AutoCalibState.MONITORING
+        self._next_check_ts = self._last_trigger_ts
+        self._last_hourly_check_ts = None
+        return True
+
     def check_hourly(
         self,
         now_wall: float,
         algo: "SmartPI",
         ext_temp: float | None = None,
         current_temp: float | None = None,
+        start_guard: Callable[[float], str | None] | None = None,
     ) -> AutoCalibEvent | None:
         """
         Main supervision entry point.
 
-        Called on every SmartPI cycle. Rate-limited to execute logic once per hour.
+        Check hourly, or at the normal control interval while a due run waits.
 
         Args:
             now_wall: Current wall-clock timestamp (time.time())
             algo: SmartPI algorithm instance (read-only access to state)
             ext_temp: Current outdoor temperature (°C), optional
             current_temp: Current indoor temperature (°C), optional
+            start_guard: Return a reason to defer a due automatic run, if any.
 
         Returns:
             AutoCalibEvent to fire, or None.
         """
-        # Rate-limit: only run once per hour
+        interval = SMARTPI_RECALC_INTERVAL_SEC if self.wait_reason else _HOURLY_CHECK_INTERVAL_S
         if (
             self._last_hourly_check_ts is not None
-            and (now_wall - self._last_hourly_check_ts) < _HOURLY_CHECK_INTERVAL_S
+            and (now_wall - self._last_hourly_check_ts) < interval
         ):
             return None
 
+        self.wait_reason = None
         self._last_hourly_check_ts = now_wall
         _LOGGER.debug("%s - AutoCalib hourly check (state=%s)", self._name, self._state.value)
 
@@ -264,7 +283,7 @@ class AutoCalibTrigger:
             return self._check_phase_initial(now_wall, algo)
 
         if self._state == AutoCalibState.MONITORING:
-            return self._check_monitoring(now_wall, algo, ext_temp, current_temp)
+            return self._check_monitoring(now_wall, algo, ext_temp, current_temp, start_guard)
 
         # TRIGGERED / IDLE: no action needed here
         return None
@@ -359,6 +378,7 @@ class AutoCalibTrigger:
         algo: "SmartPI",
         ext_temp: float | None,
         current_temp: float | None,
+        start_guard: Callable[[float], str | None] | None = None,
     ) -> AutoCalibEvent | None:
         """Evaluate guards and stagnation criteria, trigger if needed. §4.1/4.2."""
 
@@ -395,7 +415,10 @@ class AutoCalibTrigger:
         # §4.2 Stagnation evaluation
         stagnating = self._evaluate_stagnation(algo, ext_temp, current_temp)
         if stagnating:
-            # Trigger calibration
+            if start_guard is not None:
+                self.wait_reason = start_guard(now_wall)
+                if self.wait_reason:
+                    return None
             return self._do_trigger(now_wall, algo, stagnating)
 
         if scheduled:
@@ -572,6 +595,7 @@ class AutoCalibTrigger:
         self, now_wall: float, algo: "SmartPI", triggered_params: list[str]
     ) -> AutoCalibEvent:
         """§4.3 — Trigger calibration and update state."""
+        self.wait_reason = None
         self._triggered_params = list(triggered_params)
         self._last_trigger_ts = now_wall
         self._next_check_ts = None

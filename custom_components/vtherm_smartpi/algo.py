@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
 from math import exp, isfinite
@@ -1502,6 +1503,14 @@ class SmartPI:
         # Load Guard State
         self.guards.load_state(state.get("guards_state", {}))
         self.autocalib.load_state(state.get("ac_state", {}))
+        # Pre-coordination builds could persist an automatic request for a
+        # future tick. It must pass the live start checks after an upgrade.
+        if (
+            self.calibration_mgr.calibration_requested
+            and not self.calibration_mgr.is_calibrating
+            and self.autocalib.recheck_pending_automatic_request()
+        ):
+            self.calibration_mgr.calibration_requested = False
 
         # Load FF trim state; freeze for a few cycles after reboot
         self._ff_trim.load_state(state.get("ff_v2_trim", {}))
@@ -2046,6 +2055,7 @@ class SmartPI:
         cycle_boundary: bool = False,
         off_reason: str | None = None,
         temperature_measure_id: Any | None = None,
+        auto_calibration_check: Callable[[], bool] | None = None,
     ) -> float:
         """
         Compute the next duty-cycle command.
@@ -2256,6 +2266,17 @@ class SmartPI:
                 now=now,
                 phase=self.phase,
             )
+            # Admit and start in one synchronous control pass. A pending
+            # automatic request must never take a room out of pulse control.
+            if (
+                auto_calibration_check is not None
+                and not self.calibration_mgr.is_calibrating
+                and self._learning_enabled
+                and not self.vt_safety_override
+                and hvac_mode in (VThermHvacMode_HEAT, VThermHvacMode_COOL)
+                and auto_calibration_check()
+            ):
+                self.calibration_mgr.start_calibration(now)
 
         if self.calibration_mgr.is_calibrating:
             self.fftrim_coord.invalidate_context(

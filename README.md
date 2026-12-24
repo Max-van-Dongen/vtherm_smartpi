@@ -1,5 +1,7 @@
 > **Custom coordinated-flow fork:** Install both forks and see the [setup and control logic](https://github.com/Max-van-Dongen/versatile_thermostat/blob/main/documentation/en/coordinated-boiler-flow.md). This adds opt-in boiler water-temperature control with matching SmartPI valve compensation. Existing installations keep their behavior until enabled.
 
+> **Room calibration in 0.6.6.post8** - Automatic calibration runs in one room at a time. Final cooldown keeps its original threshold when the heating schedule drops. Install VTherm 10.6.6.post33 for the Chauffage schedule check and [live progress on the boiler pulse card](https://github.com/Max-van-Dongen/versatile_thermostat/blob/main/documentation/en/coordinated-boiler-flow.md#room-calibration).
+
 # Versatile Thermostat SmartPI
 
 [Lire la version française](README.fr.md)

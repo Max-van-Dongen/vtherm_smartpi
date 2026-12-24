@@ -5,6 +5,7 @@ import logging
 import time
 from typing import TYPE_CHECKING
 from homeassistant.util import slugify
+from homeassistant.components.climate import DOMAIN as CLIMATE_DOMAIN
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_time_interval
@@ -14,6 +15,8 @@ from datetime import timedelta
 from .algo import SmartPI
 from .state_store import SmartPIStateStore
 from .smartpi.const import (
+    AutoCalibState,
+    HYST_UPPER_C,
     SMARTPI_RECALC_INTERVAL_SEC,
     SmartPIPhase,
     SmartPICalibrationResult,
@@ -191,11 +194,32 @@ class SmartPIHandler:
                     return
                 if data and t.prop_algorithm:
                     t.prop_algorithm.load_state(data)
+                    if isinstance(t.prop_algorithm, SmartPI):
+                        self._reconcile_restored_calibration(t.prop_algorithm)
                     _LOGGER.debug("%s - SmartPI state loaded", t)
             except Exception as e:
                 # A failed restore may leave the algorithm with only part of its model.
                 self._store.close()
                 _LOGGER.error("%s - Failed to load SmartPI state: %s", t, e)
+
+    def _reconcile_restored_calibration(self, algo: SmartPI) -> None:
+        """Allow one automatic resume and retire interrupted legacy requests."""
+        mgr, supervisor = algo.calibration_mgr, algo.autocalib
+        if (
+            mgr.is_calibrating
+            and "manual_request" not in supervisor.triggered_params
+            and self._other_room_calibrating()
+        ):
+            mgr.reset()
+        # A pre-upgrade active run has no safe target to resume. Complete
+        # cancellation here even when the thermostat remains off on startup.
+        if (
+            supervisor.state == AutoCalibState.TRIGGERED
+            and not mgr.is_calibrating
+            and not mgr.calibration_requested
+        ):
+            supervisor.on_calibration_complete(time.time(), algo, SmartPICalibrationResult.CANCELLED)
+            mgr.take_completed_result()
 
     async def async_startup(self):
         """Startup actions."""
@@ -355,6 +379,53 @@ class SmartPIHandler:
                 return 1.0
         return algo.calculated_on_percent
 
+    def _calibration_wait_reason(self, now_wall: float) -> str | None:
+        """Check the live schedule and peers only when a calibration is due."""
+        t = self._thermostat
+        if t.vtherm_hvac_mode == VThermHvacMode_HEAT:
+            setback = getattr(t, "has_scheduled_setback", None)
+            if callable(setback) and setback(now_wall) is True:
+                return "scheduled_setback"
+            # After the setback, don't start by waiting all night for the
+            # initial cooldown. Reconsider as the room re-enters its band.
+            if t.current_temperature >= t.target_temperature + HYST_UPPER_C:
+                return "above_target"
+
+        return "other_room" if self._other_room_calibrating() else None
+
+    def _other_room_calibrating(self) -> bool:
+        """Include manual and restored calibrations in this Home Assistant instance."""
+        t = self._thermostat
+        # Removing a thermostat automatically frees its place.
+        climate = t.hass.data.get(CLIMATE_DOMAIN)
+        for peer in getattr(climate, "entities", ()):
+            other = getattr(peer, "prop_algorithm", None)
+            if peer is t or not isinstance(other, SmartPI):
+                continue
+            if other.calibration_mgr.is_calibrating or other.calibration_mgr.calibration_requested:
+                return True
+        return False
+
+    def _check_auto_calibration(self) -> bool:
+        """Start only on a validated control tick, with no await before admission."""
+        if self._removed:
+            return False
+        t = self._thermostat
+        supervisor = t.prop_algorithm.autocalib
+        previous = supervisor.wait_reason
+        event = supervisor.check_hourly(
+            now_wall=time.time(),
+            algo=t.prop_algorithm,
+            ext_temp=t.current_outdoor_temperature,
+            current_temp=t.current_temperature,
+            start_guard=self._calibration_wait_reason,
+        )
+        self._should_publish_intermediate |= previous != supervisor.wait_reason
+        if event is None:
+            return False
+        self._fire_autocalib_event(event)
+        return event.should_trigger_calibration
+
     async def control_heating(self, timestamp=None, force=False):
         """Control heating using SmartPI."""
         t = self._thermostat
@@ -440,6 +511,7 @@ class SmartPIHandler:
                 cycle_boundary=cycle_boundary,
                 off_reason=t.hvac_off_reason,
                 temperature_measure_id=getattr(t, "last_temperature_measure", None),
+                auto_calibration_check=self._check_auto_calibration,
             )
 
             # Force cycle restart on deadband and near-band transitions so the
@@ -491,6 +563,9 @@ class SmartPIHandler:
                 force
                 or pulse_changed
                 or (t.prop_algorithm.phase == SmartPIPhase.CALIBRATION)
+                # VT can end the run during recalculate(), before this call.
+                # A switch must not finish the old full-power PWM cycle.
+                or (isinstance(algo, SmartPI) and algo.calibration_mgr.completion_pending is True)
                 or (t.prop_algorithm.phase == SmartPIPhase.HYSTERESIS and on_percent_changed)
             )
 
@@ -536,13 +611,14 @@ class SmartPIHandler:
         if self._store and t.prop_algorithm:
             self._store.schedule_save(t.prop_algorithm)
 
-        # --- AutoCalibTrigger: hourly check ---
+        # Report progress even when the room sensor value has not changed.
         if t.prop_algorithm and isinstance(t.prop_algorithm, SmartPI):
             algo = t.prop_algorithm
             now_wall = time.time()
 
             # A calibration run ended since the previous pass
             completed_result = algo.calibration_mgr.take_completed_result()
+            self._should_publish_intermediate |= algo.calibration_mgr.is_calibrating is True or completed_result is not None
             if completed_result is not None:
                 ac_event = algo.autocalib.on_calibration_complete(
                     now_wall=now_wall,
@@ -551,26 +627,6 @@ class SmartPIHandler:
                 )
                 if ac_event is not None:
                     self._fire_autocalib_event(ac_event)
-
-            # Hourly stagnation check
-            ac_event = (
-                None
-                if getattr(algo, "_flow_learning_blocked", False) is True
-                else algo.autocalib.check_hourly(
-                    now_wall=now_wall,
-                    algo=algo,
-                    ext_temp=t.current_outdoor_temperature,
-                    current_temp=t.current_temperature,
-                )
-            )
-            if ac_event is not None:
-                self._fire_autocalib_event(ac_event)
-                if ac_event.should_trigger_calibration:
-                    # AutoCalibTrigger decided to start a calibration
-                    algo.calibration_mgr.request_calibration(phase=algo.phase)
-                    _LOGGER.warning(
-                        "%s - AutoCalib: calibration requested by supervisor", t.name
-                    )
 
         if self._should_publish_intermediate:
             async_dispatcher_send(t.hass, diag_update_signal(t.unique_id))
@@ -630,7 +686,8 @@ class SmartPIHandler:
         if not algo or not isinstance(algo, SmartPI):
             return
 
-        if not algo.calibration_mgr.is_calibrating:
+        algo.autocalib.wait_reason = None
+        if not (algo.calibration_mgr.is_calibrating or algo.calibration_mgr.calibration_requested):
             return
 
         _LOGGER.info("%s - HVAC OFF: canceling ongoing calibration", t.name)

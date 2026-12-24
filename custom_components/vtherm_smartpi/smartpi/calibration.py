@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from math import isfinite
 from typing import TYPE_CHECKING
 
 from .timestamp_utils import monotonic_to_wall_ts, wall_to_monotonic_ts
@@ -63,6 +64,8 @@ class CalibrationManager:
         self._last_calibration_time: float | None = None
         self._calibration_state: SmartPICalibrationPhase = SmartPICalibrationPhase.IDLE
         self._calibration_start_time: float | None = None
+        self._start_target_temp: float | None = None
+        self._start_is_cool: bool | None = None
         self._force_calibration_requested: bool = False
         self._calibration_result: SmartPICalibrationResult = SmartPICalibrationResult.PENDING
         # Result of a run that ended since the last take_completed_result() (runtime only)
@@ -74,6 +77,8 @@ class CalibrationManager:
             self._completed_result = SmartPICalibrationResult.CANCELLED
         self._calibration_state = SmartPICalibrationPhase.IDLE
         self._calibration_start_time = None
+        self._start_target_temp = None
+        self._start_is_cool = None
         self._force_calibration_requested = False
         self._calibration_result = SmartPICalibrationResult.PENDING
         # Note: _last_calibration_time is NOT reset to preserve history
@@ -102,15 +107,28 @@ class CalibrationManager:
         """
         self._calibration_state = SmartPICalibrationPhase.COOL_DOWN
         self._calibration_start_time = now
+        self._start_target_temp = None
+        self._start_is_cool = None
         self._force_calibration_requested = False
         self._calibration_result = SmartPICalibrationResult.PENDING
 
     def handle_timeout(self) -> None:
         """Handle calibration timeout."""
+        self._finish(SmartPICalibrationResult.CANCELLED)
+
+    def _finish(self, result: SmartPICalibrationResult) -> None:
+        """Release the active cycle and report its outcome once to AutoCalib."""
         self._calibration_state = SmartPICalibrationPhase.IDLE
         self._calibration_start_time = None
-        self._calibration_result = SmartPICalibrationResult.CANCELLED
-        self._completed_result = self._calibration_result
+        self._start_target_temp = None
+        self._start_is_cool = None
+        self._calibration_result = result
+        self._completed_result = result
+
+    @property
+    def completion_pending(self) -> bool:
+        """The scheduler still has to hand the valve or switch back to normal control."""
+        return self._completed_result is not None
 
     def take_completed_result(self) -> SmartPICalibrationResult | None:
         """Return the result of a run that ended since the last call, then forget it."""
@@ -244,9 +262,7 @@ class CalibrationManager:
 
         # Safety/Exit conditions - HVAC OFF
         if hvac_mode == VThermHvacMode_OFF:
-            self._calibration_state = SmartPICalibrationPhase.IDLE
-            self._calibration_result = SmartPICalibrationResult.CANCELLED
-            self._completed_result = self._calibration_result
+            self._finish(SmartPICalibrationResult.CANCELLED)
             return CalibrationResult(
                 on_percent=0.0,
                 phase=SmartPICalibrationPhase.IDLE,
@@ -256,6 +272,25 @@ class CalibrationManager:
 
         # Determine heating vs cooling mode
         is_cool = (hvac_mode == VThermHvacMode_COOL)
+        # Capture the actual setpoint on the first calculation, not when
+        # calibration was requested (which can be well before it starts).
+        if self._start_target_temp is None:
+            self._start_target_temp = target_temp
+            self._start_is_cool = is_cool
+        # A heating setback during final cooldown cannot energize the
+        # heater. Keep the original finish line. In every other case, yield
+        # to the new setting without counting a failed calibration.
+        passive_setback = (
+            not is_cool
+            and self.state == SmartPICalibrationPhase.COOL_DOWN_FINAL
+            and target_temp < self._start_target_temp
+        )
+        if is_cool != self._start_is_cool or (target_temp != self._start_target_temp and not passive_setback):
+            _LOGGER.info("%s - Calibration cancelled after mode or target change", self._name)
+            self._finish(SmartPICalibrationResult.CANCELLED)
+            return CalibrationResult(0.0, self.state, self.calibration_result, "target_or_mode_changed")
+
+        target_temp = self._start_target_temp
         on_low = 1.0 if is_cool else 0.0
         on_high = 0.0 if is_cool else 1.0
 
@@ -263,10 +298,7 @@ class CalibrationManager:
             target_temp, current_temp, is_cool, ext_temp
         )
         if unreachable_phase is not None:
-            self._calibration_state = SmartPICalibrationPhase.IDLE
-            self._calibration_start_time = None
-            self._calibration_result = SmartPICalibrationResult.UNREACHABLE
-            self._completed_result = self._calibration_result
+            self._finish(SmartPICalibrationResult.UNREACHABLE)
             return CalibrationResult(
                 on_percent=0.0,
                 phase=SmartPICalibrationPhase.IDLE,
@@ -305,11 +337,8 @@ class CalibrationManager:
             on_percent = on_low
             if current_temp <= target_temp:
                 _LOGGER.info("%s - Calibration: Cycle Completed -> IDLE", self._name)
-                self._calibration_state = SmartPICalibrationPhase.IDLE
                 self._last_calibration_time = time.time()
-                self._calibration_start_time = None
-                self._calibration_result = SmartPICalibrationResult.SUCCESS
-                self._completed_result = self._calibration_result
+                self._finish(SmartPICalibrationResult.SUCCESS)
                 message = "completed"
 
                 # Check success (logging)
@@ -373,6 +402,28 @@ class CalibrationManager:
         else:
             self._calibration_result = SmartPICalibrationResult.PENDING
 
+        self._start_target_temp = None
+        self._start_is_cool = None
+        self._completed_result = None
+        if not self.is_calibrating:
+            return
+
+        # A new cycle saved before its first sample has explicit nulls.
+        # Older versions omitted the target. Guessing from a night preset
+        # could resume heating or hold the room for hours.
+        target = state.get("calibration_target_temp")
+        is_cool = state.get("calibration_is_cool")
+        before_first_sample = (
+            self.state == SmartPICalibrationPhase.COOL_DOWN
+            and "calibration_target_temp" in state and target is None and is_cool is None
+        )
+        valid = type(target) in (float, int) and isfinite(target) and isinstance(is_cool, bool)
+        if self._calibration_start_time is None or not (before_first_sample or valid):
+            self._finish(SmartPICalibrationResult.CANCELLED)
+            return
+        self._start_target_temp = target
+        self._start_is_cool = is_cool
+
     def save_state(self) -> dict:
         """
         Save state to persistence dict.
@@ -384,6 +435,8 @@ class CalibrationManager:
             "last_calibration_time": self._last_calibration_time,
             "calibration_state": self._calibration_state.value if self._calibration_state else None,
             "calibration_start_time": monotonic_to_wall_ts(self._calibration_start_time),
+            "calibration_target_temp": self._start_target_temp,
+            "calibration_is_cool": self._start_is_cool,
             "force_calibration_requested": self._force_calibration_requested,
             "calibration_result": self._calibration_result.value if self._calibration_result else None,
         }
@@ -391,6 +444,23 @@ class CalibrationManager:
     # -------------------------------------------------------------------------
     # Properties for diagnostic access
     # -------------------------------------------------------------------------
+
+    @property
+    def start_target_temp(self) -> float | None:
+        """Return the original thermostat setpoint of the current run."""
+        return self._start_target_temp
+
+    @property
+    def phase_target_temp(self) -> float | None:
+        """Return the actual transition threshold of the current phase."""
+        target = self._start_target_temp
+        if target is None or not self.is_calibrating:
+            return None
+        if self.state == SmartPICalibrationPhase.COOL_DOWN:
+            return target - HYST_LOWER_C
+        if self.state == SmartPICalibrationPhase.HEAT_UP:
+            return target + HYST_UPPER_C
+        return target
 
     @property
     def state(self) -> SmartPICalibrationPhase:

@@ -15,6 +15,7 @@ from typing import Any, Dict, TYPE_CHECKING
 from .const import (
     ABConfidenceState,
     SmartPIPhase,
+    SmartPICalibrationPhase,
     AB_HISTORY_SIZE,
     AB_MIN_SAMPLES_A,
     AB_MIN_SAMPLES_B,
@@ -488,16 +489,32 @@ def _build_autocalib(algo: SmartPI) -> Dict[str, Any]:
         "state": autocalib.state.value,
         "model_degraded": autocalib.model_degraded,
         "last_trigger_ts": autocalib.last_trigger_ts_iso,
+        "triggered_params": autocalib.triggered_params,
         "next_check_ts": autocalib.next_check_ts_iso,
         "snapshot_age_h": autocalib.snapshot_age_h,
     }
 
 
 def _build_calibration(algo: SmartPI) -> Dict[str, Any]:
-    """Return the calibration phase, its retry count and its last run time."""
-    last_time = algo.calibration_mgr.last_calibration_time
+    """Return progress toward the next threshold using the raw room reading."""
+    mgr = algo.calibration_mgr
+    last_time = mgr.last_calibration_time
+    started = mgr.calibration_start_time
+    target = mgr.phase_target_temp
+    room = algo._last_current_temp
+    remaining = None
+    if target is not None and room is not None:
+        delta = target - room if mgr.state == SmartPICalibrationPhase.HEAT_UP else room - target
+        remaining = round(max(0.0, delta), 2)
     return {
         "state": algo.calibration_state,
+        "wait_reason": algo.autocalib.wait_reason,
+        "start_target_temp": _round_optional(mgr.start_target_temp, 2),
+        "target_temp": _round_optional(target, 2),
+        "remaining_delta_c": remaining,
+        "elapsed_minutes": (
+            int(max(0.0, time.monotonic() - started) / 60) if mgr.is_calibrating and started is not None else None
+        ),
         "retry_count": algo.autocalib.retry_count,
         "last_time": datetime.fromtimestamp(last_time).isoformat() if last_time else None,
     }
